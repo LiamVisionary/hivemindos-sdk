@@ -1,0 +1,24 @@
+name: Publish to npm
+
+# Run by hand from this repository's Actions tab, after the version in package.json went up. npm trusts this file by
+# name (package settings, Trusted publishing), so no npm token is stored anywhere.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm test
+      - run: npm publish

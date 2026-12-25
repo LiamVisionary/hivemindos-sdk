@@ -20,6 +20,8 @@ export const HIVEMINDOS_END_USER_HEADER = "x-hivemindos-end-user" as const;
 
 const RETRYABLE = new Set<number>(HIVEMINDOS_RETRYABLE_STATUSES);
 const MAX_RETRIES = 10;
+/** The longest a timer can wait (about 24.8 days). A longer one would fire at once. */
+const MAX_TIMER_MS = 2_147_483_647;
 
 export type HivemindOSRetryOptions = {
   /** Deadline for each attempt, in milliseconds. Default 60 000. */
@@ -45,12 +47,14 @@ export type HivemindOSResponseMeta = {
   /** Seconds to wait before retrying, from `Retry-After` or the body's `retryAfterSeconds`. */
   retryAfter?: number;
   retryAfterSeconds?: number;
-  /** True for 429, 502, 503, 504, timeouts and network errors. */
+  /** True for 429, 502, 503, 504, timeouts, network errors and a 409 `in_progress`. */
   retryable?: boolean;
   /** How many attempts were made, including the first. */
   attempts?: number;
   /** The idempotency key every attempt used. Retry later with this same key. */
   idempotencyKey?: string;
+  /** The original error behind a `timeout` or `network_error`, such as a payment your own `fetch` refused. Not enumerable, so it is not serialised. */
+  cause?: unknown;
 };
 
 /** Thrown only where a raw `Response` is returned (downloads) and none arrived. */
@@ -88,6 +92,8 @@ export function resolveRetryPolicy(...layers: Array<HivemindOSRetryOptions | und
   if (!Number.isInteger(policy.retries) || policy.retries < 0 || policy.retries > MAX_RETRIES) throw new Error(`retries must be a whole number from 0 to ${MAX_RETRIES}.`);
   if (!Number.isFinite(policy.retryDelayMs) || policy.retryDelayMs < 0) throw new Error("retryDelayMs must be zero or more milliseconds.");
   if (!Number.isFinite(policy.maxRetryDelayMs) || policy.maxRetryDelayMs < 0) throw new Error("maxRetryDelayMs must be zero or more milliseconds.");
+  policy.timeoutMs = Math.min(policy.timeoutMs, MAX_TIMER_MS);
+  policy.maxRetryDelayMs = Math.min(policy.maxRetryDelayMs, MAX_TIMER_MS);
   return policy;
 }
 
@@ -170,10 +176,12 @@ export type TransportRequest = {
   method: string;
   headers: Headers;
   /** Resent unchanged on every attempt, so it must not be a one-shot stream. */
-  body?: string | Uint8Array<ArrayBuffer>;
+  body?: string | Uint8Array;
   policy: ResolvedRetryPolicy;
   /** The caller's own cancel. Aborting it throws its reason, as fetch does; it is never retried. */
   signal?: AbortSignal;
+  /** The caller reads the body after this returns (a download), so its signal goes on cancelling it. */
+  signalCoversBody?: boolean;
 };
 
 type Attempt<T> =
@@ -189,13 +197,16 @@ async function sendWithRetries<T>(request: TransportRequest, read: (response: Re
   for (let attempt = 1; ; attempt += 1) {
     if (signal?.aborted) throw abortReason(signal);
     const controller = new AbortController();
-    let timedOut = false;
+    let timedOut = false, responded = false;
     const timer = setTimeout(() => {
       timedOut = true;
       controller.abort(new DOMException("The request timed out.", "TimeoutError"));
     }, policy.timeoutMs);
     const onAbort = () => controller.abort(abortReason(signal as AbortSignal));
-    signal?.addEventListener("abort", onAbort, { once: true });
+    // A download's signal must outlive this call. AbortSignal.any follows it without leaving a listener on a signal that many downloads share.
+    const linked = request.signalCoversBody && signal && typeof AbortSignal.any === "function" ? AbortSignal.any([signal, controller.signal]) : null;
+    if (!linked) signal?.addEventListener("abort", onAbort, { once: true });
+    const attemptSignal = linked ?? controller.signal;
     let outcome: Attempt<T>;
     try {
       // Raced against the deadline too, so a custom fetch that ignores its signal cannot hang the call.
@@ -205,18 +216,21 @@ async function sendWithRetries<T>(request: TransportRequest, read: (response: Re
         const response = await fetcher(request.url, {
           method: request.method,
           headers: request.headers,
-          body: request.body,
-          signal: controller.signal,
+          body: request.body as BodyInit | undefined,
+          signal: attemptSignal,
+          // The API never redirects. Following one could carry a credential to another origin, so a 3xx comes back as a failure.
+          redirect: "manual",
         });
         return { response, value: await read(response) };
-      })(), controller.signal);
+      })(), attemptSignal);
       outcome = { kind: "response", response, value, attempts: attempt };
+      responded = true;
     } catch (error) {
       if (signal?.aborted) throw abortReason(signal);
       outcome = { kind: "error", code: timedOut ? "timeout" : "network_error", cause: error, attempts: attempt };
     } finally {
       clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
+      if (!request.signalCoversBody || !responded) signal?.removeEventListener("abort", onAbort);
     }
     const retryable = outcome.kind === "error" || RETRYABLE.has(outcome.response.status);
     if (!retryable || attempt > policy.retries) return outcome;
@@ -224,6 +238,7 @@ async function sendWithRetries<T>(request: TransportRequest, read: (response: Re
     const retryAfterMs = retryAfter === undefined ? 0 : retryAfter * 1000;
     // A wait longer than the caller allowed is theirs to schedule: return it with `retryAfter`.
     if (retryAfterMs > policy.maxRetryDelayMs) return outcome;
+    signal?.removeEventListener("abort", onAbort);
     if (outcome.kind === "response") await outcome.response.body?.cancel().catch(() => undefined);
     await sleep(Math.max(backoffMs(policy, attempt), retryAfterMs), signal);
   }
@@ -243,11 +258,19 @@ function isEnvelope(value: unknown): value is { ok: boolean } & Record<string, u
   return Boolean(value) && typeof value === "object" && !Array.isArray(value) && typeof (value as { ok?: unknown }).ok === "boolean";
 }
 
-function transportFailureMessage(code: HivemindOSTransportErrorCode, policy: ResolvedRetryPolicy) {
+function transportFailureMessage(code: HivemindOSTransportErrorCode, policy: ResolvedRetryPolicy, cause?: unknown) {
+  const reason = cause instanceof Error ? cause.message.trim().replace(/[.\s]+$/u, "") : "";
   return code === "timeout"
     ? `HivemindOS did not answer within ${Math.round(policy.timeoutMs / 1000)} seconds. It is safe to retry with the same idempotency key.`
-    : "HivemindOS could not be reached. Check the connection and retry with the same idempotency key.";
+    : `HivemindOS could not be reached${reason ? `: ${reason}` : ""}. If the connection failed, retry with the same idempotency key.`;
 }
+
+function withCause<T extends object>(result: T, cause: unknown): T {
+  return Object.defineProperty(result, "cause", { value: cause, enumerable: false });
+}
+
+/** The API's answers while the first request or payment with this idempotency key still runs. It is not a conflict: ask again. */
+const IN_PROGRESS = /^That (?:request is (?:still|already) in progress|payment is (?:still|already) being confirmed)\./u;
 
 /**
  * One JSON API call. Never throws for an HTTP failure, a timeout or a network
@@ -261,15 +284,15 @@ export async function requestEnvelope<TSuccess extends Record<string, unknown>, 
   const idempotencyKey = request.headers.get("idempotency-key") ?? undefined;
   const outcome = await sendWithRetries(request, readJson, (value) => value);
   if (outcome.kind === "error") {
-    return {
+    return withCause({
       ok: false,
-      error: transportFailureMessage(outcome.code, request.policy),
+      error: transportFailureMessage(outcome.code, request.policy, outcome.cause),
       code: outcome.code,
       status: outcome.code === "timeout" ? 504 : 0,
       retryable: true,
       attempts: outcome.attempts,
       ...(idempotencyKey ? { idempotencyKey } : {}),
-    } as unknown as Result;
+    }, outcome.cause) as unknown as Result;
   }
   const { response, value, attempts } = outcome;
   return envelopeFromResponse<TSuccess, TFailure>(response, value, attempts, idempotencyKey);
@@ -287,17 +310,21 @@ export function envelopeFromResponse<TSuccess extends Record<string, unknown>, T
   const payload = isEnvelope(value) ? value : null;
   const status = typeof payload?.status === "number" ? payload.status : response.status;
   const retryAfter = retryAfterSecondsFrom(response.headers, payload);
+  const inProgress = response.status === 409 && !payload?.code && typeof payload?.error === "string" && IN_PROGRESS.test(payload.error);
   return {
     ...(payload ?? {}),
     ok: false,
     error: typeof payload?.error === "string" && payload.error
       ? payload.error
-      : response.ok ? "HivemindOS returned an invalid response." : `HivemindOS request failed with HTTP ${response.status}.`,
-    code: typeof payload?.code === "string" && payload.code ? payload.code : payload || !response.ok ? codeForStatus(status) : "invalid_response",
+      : response.ok ? "HivemindOS returned an invalid response."
+      // A browser hides a redirect's status, so say what it was.
+      : response.type === "opaqueredirect" ? "HivemindOS answered with a redirect, which is never followed. Check baseUrl."
+      : `HivemindOS request failed with HTTP ${response.status}.`,
+    code: inProgress ? "in_progress" : typeof payload?.code === "string" && payload.code ? payload.code : payload || !response.ok ? codeForStatus(status) : "invalid_response",
     // A payload may use `status` for its own meaning; only a number is the HTTP status.
     ...(payload && "status" in payload && typeof payload.status !== "number" ? {} : { status }),
     ...(retryAfter !== undefined ? { retryAfter } : {}),
-    retryable: RETRYABLE.has(status) || RETRYABLE.has(response.status),
+    retryable: inProgress || RETRYABLE.has(status) || RETRYABLE.has(response.status),
     attempts,
     ...(idempotencyKey ? { idempotencyKey } : {}),
   } as unknown as Result;
@@ -306,7 +333,7 @@ export function envelopeFromResponse<TSuccess extends Record<string, unknown>, T
 /** The envelope for a call that never got a response (a timeout or network error). */
 export function transportFailureEnvelope(error: HivemindOSRequestError, request: Pick<TransportRequest, "headers" | "policy">): ApiFailure<HivemindOSResponseMeta> {
   const idempotencyKey = request.headers.get("idempotency-key") ?? undefined;
-  return {
+  return withCause({
     ok: false,
     error: error.message || transportFailureMessage(error.code, request.policy),
     code: error.code,
@@ -314,7 +341,7 @@ export function transportFailureEnvelope(error: HivemindOSRequestError, request:
     retryable: true,
     attempts: error.attempts,
     ...(idempotencyKey ? { idempotencyKey } : {}),
-  } as unknown as ApiFailure<HivemindOSResponseMeta>;
+  }, error.cause) as unknown as ApiFailure<HivemindOSResponseMeta>;
 }
 
 /**
@@ -325,7 +352,7 @@ export function transportFailureEnvelope(error: HivemindOSRequestError, request:
 export async function requestRaw(request: TransportRequest): Promise<Response> {
   const outcome = await sendWithRetries(request, async (response) => response, () => undefined);
   if (outcome.kind === "error") {
-    throw new HivemindOSRequestError(outcome.code, transportFailureMessage(outcome.code, request.policy), outcome.attempts, { cause: outcome.cause });
+    throw new HivemindOSRequestError(outcome.code, transportFailureMessage(outcome.code, request.policy, outcome.cause), outcome.attempts, { cause: outcome.cause });
   }
   return outcome.response;
 }

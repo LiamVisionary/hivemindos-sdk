@@ -9,6 +9,7 @@ import {
   HIVEMINDOS_PLATFORM_API_BASE_URL,
   HIVEMINDOS_PLATFORM_API_VERSION,
   HIVEMINDOS_SUPERAGENT_MCP_URL,
+  AGENTPAD_FOR_AGENTS_MCP_URL,
   HIVEMINDOS_PLATFORM_CREDIT_METERED_OPERATION_IDS,
   HIVEMINDOS_PLATFORM_OPERATION_IDS,
   HIVEMINDOS_PLATFORM_SCOPES,
@@ -116,6 +117,11 @@ test("publishes the headless SuperAgent API contract", () => {
     "wallets.signatures.create",
     "trading.orders.create",
     "swaps.execute",
+    "launchpad.ballpit.launch",
+    "launchpad.ballpit.collect",
+    "launchpad.ballpit.liquidity",
+    "launchpad.ballpit.records",
+    "launchpad.ballpit.trade",
   ]);
   assert.equal(HIVEMINDOS_DATABASE_CONFIRMATIONS.migrateToCloud, "MOVE DATABASE TO CLOUD");
   assert.equal(HIVEMINDOS_DATABASE_CONFIRMATIONS.deprovision, "DELETE MANAGED DATABASE");
@@ -429,4 +435,47 @@ test("SuperAgent API client routes universal swaps, custodial and self-custody",
   assert.equal(new Headers(calls[2].init.headers).get("idempotency-key"), "swap-execute-1");
   assert.equal(JSON.parse(calls[5].init.body).sender, "0x1111111111111111111111111111111111111111");
   for (const call of calls) assert.equal(String(call.init.body || "").includes("hmos_live_swaps"), false);
+});
+
+test("AgentPad for Agents: the launch-only MCP address and the launchpad client's routes", async () => {
+  assert.equal(AGENTPAD_FOR_AGENTS_MCP_URL, "https://api.hivemindos.app/mcp/agentpad");
+  const calls = [];
+  const client = new HivemindOSClient({
+    apiKey: "hmos_live_agentpad",
+    fetch: async (url, init) => {
+      calls.push({ url: String(url), init });
+      return Response.json({ ok: true });
+    },
+  });
+  const token = "0x3333333333333333333333333333333333333333";
+  await client.launchpad.quoteLaunch({ walletId: "wallet_1", metadata: { name: "Atlas", symbol: "ATLAS" } }, { idempotencyKey: "agentpad-quote-1" });
+  await client.launchpad.launch({ quoteId: "ballpit_quote_1" }, { idempotencyKey: "agentpad-launch-1" });
+  await client.launchpad.launches({ limit: 10 });
+  await client.launchpad.collectFees({ walletId: "wallet_1", token }, { idempotencyKey: "agentpad-collect-1" });
+  await client.launchpad.records({ token });
+  await client.launchpad.setRecords({ walletId: "wallet_1", token, agent: { context: "Atlas" } }, { idempotencyKey: "agentpad-records-1" });
+  await client.launchpad.quoteTrade({ walletId: "wallet_1", token, side: "buy", amountInAtomic: "1000" }, { idempotencyKey: "agentpad-trade-q-1" });
+  await client.launchpad.trade({ quoteId: "ballpit_trade_quote_1" }, { idempotencyKey: "agentpad-trade-1" });
+  // NT-C5 (7 Dec 2026 add-on): one call from a wallet to a coin, and an own wallet's three calls; each sends
+  // confirmDestructive, set by the agent's software.
+  await client.launchpad.launchNow({ walletId: "wallet_1" }, { idempotencyKey: "agentpad-now-1" });
+  await client.launchpad.ownWallet.challenge({ address: token });
+  await client.launchpad.ownWallet.launchNow({ address: token, nonce: "n", signature: "0x01" }, { idempotencyKey: "agentpad-own-1" });
+  await client.launchpad.ownWallet.readBack({ launchId: "own_launch_1", transactionHash: `0x${"1".repeat(64)}` });
+  assert.deepEqual([JSON.parse(calls[8].init.body), JSON.parse(calls[10].init.body).confirmDestructive], [{ walletId: "wallet_1", confirmDestructive: true }, true]);
+  assert.equal(new Headers(calls[8].init.headers).get("idempotency-key"), "agentpad-now-1");
+  assert.deepEqual(calls.map((call) => `${call.init.method} ${call.url}`), [
+    "POST https://api.hivemindos.app/v1/launchpad/coins/quote",
+    "POST https://api.hivemindos.app/v1/launchpad/coins/launches",
+    "GET https://api.hivemindos.app/v1/launchpad/coins/launches?limit=10",
+    "POST https://api.hivemindos.app/v1/launchpad/coins/collect",
+    `GET https://api.hivemindos.app/v1/launchpad/coins/records?token=${token}`,
+    "POST https://api.hivemindos.app/v1/launchpad/coins/records",
+    "POST https://api.hivemindos.app/v1/launchpad/coins/trades/quote",
+    "POST https://api.hivemindos.app/v1/launchpad/coins/trades",
+    "POST https://api.hivemindos.app/v1/launchpad/coins/launch-now",
+    "POST https://api.hivemindos.app/v1/launchpad/agents/challenge",
+    "POST https://api.hivemindos.app/v1/launchpad/agents/launch-now",
+    "POST https://api.hivemindos.app/v1/launchpad/agents/read-back",
+  ]);
 });

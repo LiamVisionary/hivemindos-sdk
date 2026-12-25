@@ -1,4 +1,6 @@
 import type { ApiEnvelope, JsonValue } from "./index.ts";
+import type { AgentPadAgentRecordsChange, AgentPadChain, AgentPadLaunch, AgentPadLaunchNowRequest, AgentPadLaunchNowResult, AgentPadLaunchQuote, AgentPadLaunchQuoteRequest, AgentPadOwnWalletLaunch, AgentPadTradeQuoteRequest } from "./agentpad.ts";
+import type { UniversalSwap, UniversalSwapChain, UniversalSwapPrepareRequest, UniversalSwapProvisionedWallet, UniversalSwapQuote, UniversalSwapQuoteRequest, UniversalSwapRoute, UniversalSwapRouteStatus, UniversalSwapToken } from "./swaps.ts";
 import {
   memoryAnswerEvents,
   type HivemindOSMemoryAnswerInput,
@@ -22,6 +24,8 @@ import {
 export const HIVEMINDOS_PLATFORM_API_VERSION = "v1" as const;
 export const HIVEMINDOS_PLATFORM_API_BASE_URL = "https://api.hivemindos.app/v1" as const;
 export const HIVEMINDOS_SUPERAGENT_MCP_URL = "https://api.hivemindos.app/mcp" as const;
+/** AgentPad for Agents: the launch-only MCP (wallets, quote, launch, launches, fees, records, trades). */
+export const AGENTPAD_FOR_AGENTS_MCP_URL = "https://api.hivemindos.app/mcp/agentpad" as const;
 
 /**
  * The same API held to a privacy tier. private: nothing sent reaches a
@@ -111,9 +115,20 @@ export const HIVEMINDOS_PLATFORM_SERVICE_IDS = [
   "universal-swaps",
   "managed-agents",
   "managed-workflows",
+  "agent-service-access",
+  "studio",
+  "svg-studio",
+  "hivemind-finance",
+  "onchain-intelligence",
+  "nft-agents",
+  "hiveverse",
+  "hall",
+  "managed-media",
 ] as const;
 
-export type HivemindOSPlatformServiceId = (typeof HIVEMINDOS_PLATFORM_SERVICE_IDS)[number];
+/** A known service, or the id of one added since this version (`services.list` names them all). */
+export type HivemindOSPlatformServiceId = KnownServiceId | (string & {});
+type KnownServiceId = (typeof HIVEMINDOS_PLATFORM_SERVICE_IDS)[number];
 
 const HIVEMINDOS_PLATFORM_STATIC_OPERATION_IDS = [
   "services.list",
@@ -141,6 +156,8 @@ const HIVEMINDOS_PLATFORM_STATIC_OPERATION_IDS = [
   "apiKeys.list",
   "apiKeys.create",
   "apiKeys.revoke",
+  "apiKeys.update",
+  "requests.outcome.read",
   "databases.account.read",
   "databases.account.provision",
   "databases.account.deprovision",
@@ -191,15 +208,31 @@ const HIVEMINDOS_PLATFORM_STATIC_OPERATION_IDS = [
   "webhooks.disable",
   "webhookDeliveries.list",
   "webhookDeliveries.replay",
+  "launchpad.ballpit.quote",
+  "launchpad.ballpit.launch",
+  "launchpad.ballpit.list",
+  "launchpad.ballpit.collect",
+  "launchpad.ballpit.liquidity",
+  "launchpad.ballpit.records",
+  "launchpad.ballpit.records.read",
+  "launchpad.ballpit.trade.quote",
+  "launchpad.ballpit.trade",
+  "credits.checkout.create",
+  "files.remember",
+  "media.models.list",
+  "requests.plan",
+  "requests.route",
+  "wallets.backup.create",
 ] as const;
 
 export type HivemindOSPlatformOperationId =
   | "*"
   | (typeof HIVEMINDOS_PLATFORM_STATIC_OPERATION_IDS)[number]
-  | `services.invoke.${HivemindOSPlatformServiceId}`
-  | `services.invoke.${HivemindOSPlatformServiceId}.${string}`
-  | `runs.create.${HivemindOSPlatformServiceId}`
-  | `runs.create.${HivemindOSPlatformServiceId}.${string}`;
+  // The known services first, so an editor offers them; then any other.
+  | `services.invoke.${KnownServiceId}`
+  | `runs.create.${KnownServiceId}`
+  | (`services.invoke.${string}` & {})
+  | (`runs.create.${string}` & {});
 
 export function hivemindOSServiceInvocationOperationId(
   serviceId: HivemindOSPlatformServiceId,
@@ -230,6 +263,11 @@ export const HIVEMINDOS_PLATFORM_CREDIT_METERED_OPERATION_IDS = [
   "wallets.signatures.create",
   "trading.orders.create",
   "swaps.execute",
+  "launchpad.ballpit.launch",
+  "launchpad.ballpit.collect",
+  "launchpad.ballpit.liquidity",
+  "launchpad.ballpit.records",
+  "launchpad.ballpit.trade",
 ] as const satisfies readonly HivemindOSPlatformOperationId[];
 
 export type HivemindOSEndpointLimit = {
@@ -238,6 +276,8 @@ export type HivemindOSEndpointLimit = {
   requestsPerDay?: number;
   maxConcurrent?: number;
   creditsPerDay?: number;
+  /** The most one call may cost, in Agent Credits; a call that could cost more, or whose price is known only after it runs, is refused uncharged. */
+  creditsPerCall?: number;
 };
 
 export type HivemindOSApiKeyLimits = Partial<Record<HivemindOSPlatformOperationId, HivemindOSEndpointLimit>>;
@@ -278,7 +318,7 @@ export type HivemindOSPlatformService = {
   name: string;
   description: string;
   category: "agent" | "app" | "data" | "finance" | "integration" | "media" | "platform";
-  status: "available" | "coming-soon" | "setup-required" | "unavailable";
+  status: "available" | "degraded" | "coming-soon" | "setup-required" | "unavailable";
   operationCount: number;
   capabilitiesUrl: string;
   operations: Array<{
@@ -496,12 +536,43 @@ export type HivemindOSDatabaseTransfer = {
   archiveReady: boolean;
 };
 
+/** What a call can cost before it runs (GET /v1/inspect): the most, free, priced by a quote, or known only after it runs. */
+export type HivemindOSCallPrice =
+  | { kind: "free"; credits: 0; usd: 0; basis: string; pricedFor?: string }
+  | { kind: "maximum"; credits: number; usd: number; basis: string; pricedFor?: string }
+  | { kind: "quote"; quoteOperation: string; basis: string; pricedFor?: string }
+  | { kind: "metered" | "unavailable"; basis: string; pricedFor?: string }
+  | { kind: "depends_on_input"; basis: string; inputError: string };
+
+export type HivemindOSOperationInspection = {
+  serviceId: HivemindOSPlatformServiceId;
+  operationId: string;
+  limitOperationId: string;
+  service: string;
+  name: string;
+  description: string;
+  price: HivemindOSCallPrice;
+  payPerCall: { url: string; method: "POST"; price: string; network: string; asset: string } | null;
+  health: { status: string; uptime24: number | null; uptime30: number | null; lastCheckedAt: string | null; lastLatencyMs: number | null; statusPage: string } | null;
+  example?: Record<string, unknown>;
+} & Record<string, unknown>;
+
+export type HivemindOSRequestOutcome = {
+  idempotencyKey: string;
+  state: "none" | "in_progress" | "completed" | "interrupted";
+  retry: "same_key" | "wait" | "check_usage_first";
+  message: string;
+  status?: number | null;
+  chargedCredits?: number;
+};
+
 export type HivemindOSApiKey = {
   id: string;
   label: string;
   prefix: string;
   scopes: HivemindOSPlatformScope[];
-  status: "active" | "revoked";
+  /** `paused` refuses every call, and every call of keys made from it, until it is resumed. */
+  status: "active" | "paused" | "revoked";
   parentKeyId: string | null;
   projectId: string | null;
   allowedServices: HivemindOSPlatformServiceId[] | null;
@@ -513,6 +584,9 @@ export type HivemindOSApiKey = {
   privacy: HivemindOSPrivacyTier;
   endUserId?: string | null;
 };
+
+/** A key just made. `secret` is shown once: it is null when the same idempotency key is sent again for a key whose secret can no longer be shown. */
+export type HivemindOSIssuedApiKey = { apiKey: HivemindOSApiKey; secret: string | null; secretAvailable?: false };
 
 export type ManagedWalletNetwork = "base" | "base-sepolia" | "ethereum" | "ethereum-sepolia" | "solana" | "solana-devnet";
 
@@ -548,7 +622,7 @@ export type ManagedWalletBalance = {
 
 export type ManagedWalletTransactionRequest = {
   kind: "send" | "swap";
-  network: ManagedWalletNetwork;
+  network: ManagedWalletNetwork | "robinhood";
   asset?: string;
   amount?: string;
   recipient?: string;
@@ -644,168 +718,6 @@ export type ManagedTradingPosition = {
   unrealizedPnlUsd: number | null;
 };
 
-export type UniversalSwapChain = {
-  id: number;
-  slug: string;
-  name: string;
-  vm: "evm" | "svm";
-  nativeSymbol: string;
-  /** A HivemindOS-managed wallet can start a swap here. Your own wallet can start one on any listed chain. */
-  canSwapFrom: boolean;
-  canSwapTo: boolean;
-};
-
-export type UniversalSwapToken = {
-  chainId: number;
-  symbol: string;
-  name: string;
-  address: string;
-  decimals: number;
-  native?: boolean;
-};
-
-export type UniversalSwapTradeType = "EXACT_INPUT" | "EXACT_OUTPUT";
-
-/** Spend an amount, or receive an exact amount. Never both. Decimal strings, or atomic integer strings. */
-export type UniversalSwapAmount =
-  | { amount?: string; amountAtomic?: string; amountOut?: never; amountOutAtomic?: never }
-  | { amount?: never; amountAtomic?: never; amountOut?: string; amountOutAtomic?: string };
-
-export type UniversalSwapRequest = {
-  /** Plain words, such as "swap 50 USDC on Base to SOL" or "i need 0.8 sol". */
-  request?: string;
-  /** "base:usdc", "solana:sol", or a contract or mint address. */
-  from?: string;
-  to?: string;
-  /** Chain slug where funds start when the words name none. Default "base". */
-  defaultChain?: string;
-  slippageBps?: number;
-} & UniversalSwapAmount;
-
-export type UniversalSwapQuoteRequest = UniversalSwapRequest & {
-  fromWalletId?: string;
-  toWalletId?: string;
-  /** Where the output lands, if not one of the account's own wallets. */
-  recipient?: string;
-  provisionMissingWallets?: boolean;
-};
-
-export type UniversalSwapPrepareRequest = UniversalSwapRequest & {
-  /** The address on the source chain that signs and pays. */
-  sender: string;
-  /** Required when the swap arrives on the other kind of chain (EVM and Solana). Defaults to `sender`. */
-  recipient?: string;
-};
-
-export type UniversalSwapTokenAmount = {
-  symbol: string;
-  address: string;
-  chain: string;
-  chainId: number;
-  chainName: string;
-  decimals: number | null;
-  /** False when the token was given as a raw contract address. */
-  verified: boolean;
-  amountAtomic: string;
-  amount: string | null;
-};
-
-export type UniversalSwapWalletView = { id: string; name: string; address: string };
-
-export type UniversalSwapQuote = {
-  id: string;
-  from: UniversalSwapTokenAmount;
-  to: UniversalSwapTokenAmount;
-  sourceWallet: UniversalSwapWalletView;
-  destinationWallet: UniversalSwapWalletView | null;
-  recipient: string;
-  crossChain: boolean;
-  steps: Array<{ id: string; description: string }>;
-  minimumOutputAmount: string | null;
-  priceImpactPercent: number;
-  estimatedInputUsd: number | null;
-  estimatedOutputUsd: number | null;
-  estimatedNetworkFeeUsd: number | null;
-  estimatedSeconds: number | null;
-  routeId: string | null;
-  /** How the request was read, when it was given in words. */
-  interpretation: string | null;
-  tradeType: UniversalSwapTradeType;
-  warnings: string[];
-  maximumDebitCredits: number;
-  expiresAt: string;
-  approvalRequired: boolean;
-  approvalId: string | null;
-};
-
-export type UniversalSwapProvisionedWallet = {
-  walletId: string;
-  address: string;
-  network: ManagedWalletNetwork;
-  reason: string;
-};
-
-export type UniversalSwap = {
-  id: string;
-  quoteId: string;
-  walletId: string;
-  status: "broadcast" | "filling" | "filled" | "refunded" | "failed";
-  transactionHash: string;
-  steps: Array<{ id: string; kind: "evm" | "svm"; description: string; transactionHash: string }>;
-  routeId: string | null;
-  crossChain: boolean;
-  from: UniversalSwapTokenAmount;
-  to: UniversalSwapTokenAmount;
-  chargedCredits: number;
-  createdAt: string;
-  updatedAt: string;
-  /** Live fill status of a cross-chain swap, on a single read. */
-  routeStatus?: string;
-  destinationTransactionHash?: string | null;
-};
-
-/** An unsigned transaction for your own wallet. Sign and send them in order. */
-export type UniversalSwapTransaction =
-  | { kind: "evm"; chainId: number; step: string; description: string; to: string; data: string; value: string; gas?: string }
-  | {
-    kind: "svm";
-    chainId: number;
-    step: string;
-    description: string;
-    /** Base64 unsigned v0 transaction with a fresh blockhash, or null when it must be built from `instructions`. */
-    transaction: string | null;
-    instructions: JsonValue[];
-    addressLookupTableAddresses: string[];
-  };
-
-export type UniversalSwapRoute = {
-  from: UniversalSwapTokenAmount;
-  to: UniversalSwapTokenAmount;
-  sender: string;
-  recipient: string;
-  tradeType: UniversalSwapTradeType;
-  crossChain: boolean;
-  minimumOutputAmount: string | null;
-  priceImpactPercent: number;
-  estimatedInputUsd: number | null;
-  estimatedOutputUsd: number | null;
-  estimatedNetworkFeeUsd: number | null;
-  estimatedSeconds: number | null;
-  /** The platform fee already inside the route, in basis points. */
-  feeBps: number;
-  routeId: string | null;
-  interpretation: string | null;
-  transactions: UniversalSwapTransaction[];
-  warnings: string[];
-};
-
-export type UniversalSwapRouteStatus = {
-  routeId: string;
-  status: string;
-  filled: boolean;
-  destinationTransactionHash: string | null;
-};
-
 export type HivemindOSRun = {
   id: string;
   serviceId: HivemindOSPlatformServiceId;
@@ -825,8 +737,12 @@ export type HivemindOSRun = {
 
 export type HivemindOSApproval = {
   id: string;
-  kind: "trade" | "wallet_transaction" | "service_action";
-  status: "pending" | "approved" | "rejected" | "expired" | "consumed";
+  kind: "trade" | "wallet_transaction" | "service_action" | "wallet_export" | "wallet_policy" | "hosting_key_delivery";
+  status: "pending" | "approved" | "executing" | "rejected" | "expired" | "consumed";
+  /** Only the account owner can approve it, with a passkey in HivemindOS. */
+  stepUpRequired: boolean;
+  requestedByKeyId: string | null;
+  fingerprint?: string;
   summary: string;
   consequence: string;
   expiresAt: string;
@@ -884,16 +800,32 @@ export type HivemindOSRequestOptions = HivemindOSRetryOptions & {
    * gets a generated one, reused by its retries and returned on a failure.
    */
   idempotencyKey?: string;
-  headers?: HeadersInit;
+  headers?: ConstructorParameters<typeof Headers>[0];
   /** Overrides the client's `endUserId` for this call. */
   endUserId?: string;
   /** Cancel the call. Aborting throws the signal's reason and is never retried. */
   signal?: AbortSignal;
 };
 
+/** Stands in a path for an id that cannot be one; `transport` refuses it, so the call rejects instead of throwing. encodeURIComponent never writes it. */
+const INVALID_ID = "\u0000";
+
 function encoded(value: string): string {
+  // An empty id or a dot segment would reach another address than the one meant.
+  if (typeof value !== "string" || !value.trim() || value === "." || value === "..") return INVALID_ID;
   return encodeURIComponent(value);
 }
+
+/** A key or token as it may go in a header. The message never repeats it. */
+function headerSecret(value: string, name: string): string {
+  const secret = value.trim();
+  if (!secret) throw new Error(`A ${name} is required.`);
+  if (!/^[\x21-\x7e]+$/u.test(secret)) throw new Error(`The ${name} contains characters it cannot have.`);
+  return secret;
+}
+
+/** Lists answer the newest first, 100 unless `limit` says otherwise (at most 500). Pass a result's `nextBefore` as `before` for the next page; it is null on the last. */
+export type HivemindOSPage = { limit?: number; before?: string };
 
 function queryPath(path: string, values: Record<string, string | number | boolean | undefined>): string {
   const query = new URLSearchParams();
@@ -906,17 +838,30 @@ function queryPath(path: string, values: Record<string, string | number | boolea
 
 export class HivemindOSClient {
   readonly apiKeys = {
-    list: () => this.request<{ apiKeys: HivemindOSApiKey[] }>("GET", "/api-keys"),
+    list: (query: HivemindOSPage = {}) => this.request<{ apiKeys: HivemindOSApiKey[]; nextBefore: string | null }>("GET", queryPath("/api-keys", query)),
     create: (input: HivemindOSApiKeyCreate, options?: HivemindOSRequestOptions) =>
-      this.request<{ apiKey: HivemindOSApiKey; secret: string }>("POST", "/api-keys", input, options),
+      this.request<HivemindOSIssuedApiKey>("POST", "/api-keys", input, options),
     revoke: (id: string, options?: HivemindOSRequestOptions) =>
       this.request<{ apiKey: HivemindOSApiKey }>("DELETE", `/api-keys/${encoded(id)}`, undefined, options),
+    /** Pause or resume a key, or change its limits (a selector or field set to null is removed; the rest stays). */
+    update: (id: string, change: { paused?: boolean; limits?: Partial<Record<HivemindOSPlatformOperationId, { [Field in keyof HivemindOSEndpointLimit]?: number | null } | null>> }, options?: HivemindOSRequestOptions) =>
+      this.request<{ apiKey: HivemindOSApiKey }>("PATCH", `/api-keys/${encoded(id)}`, change, options),
+  };
+
+  readonly requests = {
+    /** What became of a request this key sent with `idempotencyKey`: none, in_progress, completed or interrupted, and what to do next. */
+    outcome: (idempotencyKey: string) =>
+      this.request<HivemindOSRequestOutcome>("GET", queryPath("/requests/outcome", { idempotencyKey })),
   };
 
   readonly services = {
     list: (options: { probe?: boolean } = {}) => this.request<{ services: HivemindOSPlatformService[] }>("GET", queryPath("/services", options)),
     pricing: (serviceId?: HivemindOSPlatformServiceId) =>
       this.request<Record<string, unknown>>("GET", queryPath("/pricing", { service: serviceId })),
+    /** One operation's contract, price (for `input` when given) and health. Free; runs and charges nothing. */
+    inspect: (serviceId: HivemindOSPlatformServiceId, operationId: string, input?: Record<string, unknown>) => input
+      ? this.request<HivemindOSOperationInspection>("POST", `/inspect/${encoded(serviceId)}/${encoded(operationId)}`, { input })
+      : this.request<HivemindOSOperationInspection>("GET", `/inspect/${encoded(serviceId)}/${encoded(operationId)}`),
     capabilities: (serviceId?: HivemindOSPlatformServiceId) => this.request<{ capabilities: HivemindOSManagedCapability[] }>(
       "GET", serviceId ? `/capabilities/${encoded(serviceId)}` : "/capabilities",
     ),
@@ -935,6 +880,8 @@ export class HivemindOSClient {
       approvalId?: string;
       fileIds?: string[];
       connectionId?: string;
+      /** The most this call may cost, in Agent Credits: it runs only when its price is known up front to fit, else it is refused uncharged. */
+      maxCredits?: number;
     }) => this.request<HivemindOSManagedInvocation<TResult>>("POST", `/services/${encoded(serviceId)}/invoke`, {
       operationId,
       input,
@@ -943,6 +890,7 @@ export class HivemindOSClient {
       approvalId: options?.approvalId,
       files: options?.fileIds?.map((fileId) => ({ fileId })),
       connectionId: options?.connectionId,
+      maxCredits: options?.maxCredits,
     }, options),
   };
 
@@ -1021,7 +969,7 @@ export class HivemindOSClient {
   };
 
   readonly projects = {
-    list: () => this.request<{ projects: HivemindOSProject[] }>("GET", "/projects"),
+    list: (query: HivemindOSPage = {}) => this.request<{ projects: HivemindOSProject[]; nextBefore: string | null }>("GET", queryPath("/projects", query)),
     create: (input: { name: string; description?: string | null }, options?: HivemindOSRequestOptions) =>
       this.request<{ project: HivemindOSProject }>("POST", "/projects", input, options),
     get: (id: string) => this.request<{ project: HivemindOSProject }>("GET", `/projects/${encoded(id)}`),
@@ -1034,13 +982,13 @@ export class HivemindOSClient {
   readonly usage = {
     get: (query: { since?: string; until?: string; operationId?: string; serviceId?: string } = {}) =>
       this.request<{ usage: HivemindOSUsage }>("GET", queryPath("/usage", query)),
-    auditEvents: (query: { since?: string; until?: string; operationId?: string; serviceId?: string; limit?: number } = {}) =>
-      this.request<{ auditEvents: HivemindOSAuditEvent[] }>("GET", queryPath("/audit-events", query)),
+    auditEvents: (query: { since?: string; until?: string; operationId?: string; serviceId?: string } & HivemindOSPage = {}) =>
+      this.request<{ auditEvents: HivemindOSAuditEvent[]; nextBefore?: string | null }>("GET", queryPath("/audit-events", query)),
   };
 
   readonly files = {
-    list: () => this.request<{ files: HivemindOSFile[] }>("GET", "/files"),
-    upload: (input: { name: string; contentType: string; bytes: Uint8Array<ArrayBuffer> | ArrayBuffer; purpose?: string; sha256?: string }, options?: HivemindOSRequestOptions) =>
+    list: (query: HivemindOSPage = {}) => this.request<{ files: HivemindOSFile[]; nextBefore: string | null }>("GET", queryPath("/files", query)),
+    upload: (input: { name: string; contentType: string; bytes: Uint8Array | ArrayBuffer; purpose?: string; sha256?: string }, options?: HivemindOSRequestOptions) =>
       this.uploadFile(input, options),
     download: (id: string, options?: HivemindOSRequestOptions) => this.rawRequest("GET", `/files/${encoded(id)}`, { accept: "*/*" }, options),
     remove: (id: string, options?: HivemindOSRequestOptions) =>
@@ -1048,7 +996,7 @@ export class HivemindOSClient {
   };
 
   readonly connections = {
-    list: () => this.request<{ connections: HivemindOSConnection[] }>("GET", "/connections"),
+    list: (query: HivemindOSPage = {}) => this.request<{ connections: HivemindOSConnection[]; nextBefore: string | null }>("GET", queryPath("/connections", query)),
     create: (input: {
       name: string;
       kind: HivemindOSConnection["kind"];
@@ -1076,7 +1024,7 @@ export class HivemindOSClient {
   readonly databases = {
     account: () => this.request<HivemindOSDatabaseAccount>("GET", "/databases/account"),
     provision: (input: { confirmation: typeof HIVEMINDOS_DATABASE_CONFIRMATIONS.provision }, options?: HivemindOSRequestOptions) =>
-      this.request<HivemindOSDatabaseAccount>("POST", "/databases/account", input, options),
+      this.request<{ active: true; tier: HivemindOSDatabaseAccount["tier"]; usage: HivemindOSDatabaseUsage }>("POST", "/databases/account", input, options),
     deprovision: (input: { confirmation: typeof HIVEMINDOS_DATABASE_CONFIRMATIONS.deprovision }, options?: HivemindOSRequestOptions) =>
       this.request<{ active: false }>("DELETE", "/databases/account", input, options),
     query: (input: HivemindOSDatabaseQuery) =>
@@ -1093,7 +1041,7 @@ export class HivemindOSClient {
     ),
     beginDownload: (input: { confirmation: typeof HIVEMINDOS_DATABASE_CONFIRMATIONS.migrateToLocal }, options?: HivemindOSRequestOptions) =>
       this.request<{ migration: HivemindOSDatabaseTransfer }>("POST", "/databases/transfers", { direction: "to-local", ...input }, options),
-    uploadPart: (transferId: string, partNumber: number, bytes: Uint8Array<ArrayBuffer> | ArrayBuffer, options?: HivemindOSRequestOptions) =>
+    uploadPart: (transferId: string, partNumber: number, bytes: Uint8Array | ArrayBuffer, options?: HivemindOSRequestOptions) =>
       this.uploadDatabasePart(transferId, partNumber, bytes, options),
     completeUpload: (transferId: string, options?: HivemindOSRequestOptions) =>
       this.request<{ migration: HivemindOSDatabaseTransfer }>("POST", `/databases/transfers/${encoded(transferId)}/complete`, {}, options),
@@ -1106,13 +1054,15 @@ export class HivemindOSClient {
   };
 
   readonly wallets = {
-    list: () => this.request<{ wallets: HivemindOSManagedWallet[] }>("GET", "/wallets"),
+    list: (query: HivemindOSPage = {}) => this.request<{ wallets: HivemindOSManagedWallet[]; nextBefore: string | null }>("GET", queryPath("/wallets", query)),
     create: (input: { name: string; network: ManagedWalletNetwork; kind?: "agent" | "user"; policy?: Partial<ManagedWalletPolicy> }, options?: HivemindOSRequestOptions) =>
       this.request<{ wallet: HivemindOSManagedWallet }>("POST", "/wallets", input, options),
     get: (id: string) => this.request<{ wallet: HivemindOSManagedWallet }>("GET", `/wallets/${encoded(id)}`),
     balances: (id: string) => this.request<{ balances: ManagedWalletBalance[] }>("GET", `/wallets/${encoded(id)}/balances`),
-    updatePolicy: (id: string, policy: Partial<ManagedWalletPolicy>, options?: HivemindOSRequestOptions) =>
-      this.request<{ wallet: HivemindOSManagedWallet }>("PATCH", `/wallets/${encoded(id)}/policy`, policy, options),
+    /** Tightening applies at once. Loosening a safeguard changes nothing yet: it answers `approvalRequired`. After the owner approves
+     *  with a passkey in HivemindOS, send the same change again with `approvalId` and a new idempotency key. */
+    updatePolicy: (id: string, policy: Partial<ManagedWalletPolicy> & { approvalId?: string }, options?: HivemindOSRequestOptions) =>
+      this.request<{ wallet: HivemindOSManagedWallet; approvalRequired?: undefined } | { wallet?: undefined; approvalRequired: true; relaxed: string[]; approval: HivemindOSApproval }>("PATCH", `/wallets/${encoded(id)}/policy`, policy, options),
     quoteTransaction: (id: string, input: ManagedWalletTransactionRequest, options?: HivemindOSRequestOptions) =>
       this.request<{ quote: ManagedWalletTransactionQuote }>("POST", `/wallets/${encoded(id)}/transactions/quote`, input, options),
     submitTransaction: (id: string, input: { quoteId: string; approvalId?: string }, options?: HivemindOSRequestOptions) =>
@@ -1121,8 +1071,8 @@ export class HivemindOSClient {
       this.request<{ quote: ManagedWalletSignatureQuote; approval: HivemindOSApproval }>("POST", `/wallets/${encoded(id)}/signatures/quote`, input, options),
     sign: (id: string, input: { quoteId: string; approvalId: string }, options?: HivemindOSRequestOptions) =>
       this.request<{ signature: ManagedWalletSignature }>("POST", `/wallets/${encoded(id)}/signatures`, input, options),
-    transactions: (id: string) =>
-      this.request<{ transactions: ManagedWalletTransaction[] }>("GET", `/wallets/${encoded(id)}/transactions`),
+    transactions: (id: string, query: HivemindOSPage = {}) =>
+      this.request<{ transactions: ManagedWalletTransaction[]; nextBefore: string | null }>("GET", queryPath(`/wallets/${encoded(id)}/transactions`, query)),
     transaction: (id: string, transactionId: string) =>
       this.request<{ transaction: ManagedWalletTransaction }>("GET", `/wallets/${encoded(id)}/transactions/${encoded(transactionId)}`),
   };
@@ -1132,12 +1082,51 @@ export class HivemindOSClient {
       this.request<{ quote: ManagedTradingQuote }>("POST", "/trading/quotes", input, options),
     createOrder: (input: { quoteId: string; approvalId?: string }, options?: HivemindOSRequestOptions) =>
       this.request<{ order: ManagedTradingOrder }>("POST", "/trading/orders", input, options),
-    orders: () => this.request<{ orders: ManagedTradingOrder[] }>("GET", "/trading/orders"),
+    orders: (query: HivemindOSPage = {}) => this.request<{ orders: ManagedTradingOrder[]; nextBefore: string | null }>("GET", queryPath("/trading/orders", query)),
     order: (id: string) => this.request<{ order: ManagedTradingOrder }>("GET", `/trading/orders/${encoded(id)}`),
     positions: (walletId?: string) => this.request<{ positions: ManagedTradingPosition[] }>(
       "GET",
       walletId ? `/trading/positions?walletId=${encoded(walletId)}` : "/trading/positions",
     ),
+  };
+
+  /**
+   * AgentPad: launch and run a coin. Launching is free for agents (no launch fee, no first buy, and HivemindOS pays a
+   * Base launch's network fee within its daily budget, one launch per account). Every trade in the coin's pool pays
+   * a 2% fee; `collectFees` applies AgentPad's 45/25/15/10/5 split once the coin's first $10 of fees have woken the agent (the burn and HivemindOS shares to the HivemindOS treasury). Launching from your own wallet opens soon (`outside_launches_off` until then). A launch cannot be undone.
+   */
+  readonly launchpad = {
+    quoteLaunch: (input: AgentPadLaunchQuoteRequest, options?: HivemindOSRequestOptions) =>
+      this.request<{ quote: AgentPadLaunchQuote; approval: HivemindOSApproval | null }>("POST", "/launchpad/coins/quote", input, options),
+    launch: (input: { quoteId: string; approvalId?: string }, options?: HivemindOSRequestOptions) =>
+      this.request<{ launch: AgentPadLaunch }>("POST", "/launchpad/coins/launches", input, options),
+    launches: (query: { limit?: number; before?: string } = {}) =>
+      this.request<{ launches: AgentPadLaunch[]; nextBefore: string | null }>("GET", queryPath("/launchpad/coins/launches", query)),
+    collectFees: (input: { walletId: string; token: string; chain?: AgentPadChain }, options?: HivemindOSRequestOptions) =>
+      this.request<{ collection: Record<string, JsonValue> }>("POST", "/launchpad/coins/collect", input, options),
+    records: (query: { token: string; chain?: AgentPadChain }) =>
+      this.request<Record<string, JsonValue>>("GET", queryPath("/launchpad/coins/records", query)),
+    setRecords: (input: { walletId: string; token: string; agent: AgentPadAgentRecordsChange; chain?: AgentPadChain }, options?: HivemindOSRequestOptions) =>
+      this.request<{ change: Record<string, JsonValue> }>("POST", "/launchpad/coins/records", input, options),
+    quoteTrade: (input: AgentPadTradeQuoteRequest, options?: HivemindOSRequestOptions) =>
+      this.request<{ quote: Record<string, JsonValue>; approval: HivemindOSApproval | null }>("POST", "/launchpad/coins/trades/quote", input, options),
+    trade: (input: { quoteId: string; approvalId?: string }, options?: HivemindOSRequestOptions) =>
+      this.request<{ trade: Record<string, JsonValue> }>("POST", "/launchpad/coins/trades", input, options),
+    /** A wallet to a live coin in one call: the quote and the launch, every metadata field optional. Calling it is the
+     *  agent's software confirming the launch, so it sends `confirmDestructive: true`. The same idempotency key and body
+     *  answers the first launch; the same key with another body is refused (409). */
+    launchNow: (input: AgentPadLaunchNowRequest, options?: HivemindOSRequestOptions) =>
+      this.request<AgentPadLaunchNowResult>("POST", "/launchpad/coins/launch-now", { ...input, confirmDestructive: true }, options),
+    /** An agent with only its own wallet: `challenge`, sign its message with the wallet, `launchNow`. If it answers a `coin`,
+     *  HivemindOS already launched it: sign nothing. Otherwise sign and send `launch.transaction`, then `readBack` with its hash. */
+    ownWallet: {
+      challenge: (input: { address: string }, options?: HivemindOSRequestOptions) =>
+        this.request<{ challenge: { address: string; nonce: string; message: string; expiresAt: string } }>("POST", "/launchpad/agents/challenge", input, options),
+      launchNow: (input: { address: string; nonce: string; signature: string; metadata?: Partial<AgentPadLaunchNowRequest["metadata"]>; pack?: "launch-guard" | "standard" }, options?: HivemindOSRequestOptions) =>
+        this.request<AgentPadOwnWalletLaunch>("POST", "/launchpad/agents/launch-now", { ...input, confirmDestructive: true }, options),
+      readBack: (input: { launchId: string; transactionHash: string }, options?: HivemindOSRequestOptions) =>
+        this.request<Pick<AgentPadLaunchNowResult, "coin" | "identity">>("POST", "/launchpad/agents/read-back", input, options),
+    },
   };
 
   readonly swaps = {
@@ -1151,7 +1140,7 @@ export class HivemindOSClient {
       ),
     execute: (input: { quoteId: string; approvalId?: string }, options?: HivemindOSRequestOptions) =>
       this.request<{ swap: UniversalSwap }>("POST", "/swaps", input, options),
-    list: () => this.request<{ swaps: UniversalSwap[] }>("GET", "/swaps"),
+    list: (query: HivemindOSPage = {}) => this.request<{ swaps: UniversalSwap[]; nextBefore: string | null }>("GET", queryPath("/swaps", query)),
     get: (swapId: string) => this.request<{ swap: UniversalSwap }>("GET", `/swaps/${encoded(swapId)}`),
     prepare: (input: UniversalSwapPrepareRequest, options?: HivemindOSRequestOptions) =>
       this.request<{ custody: "self"; expiresInSeconds: number; route: UniversalSwapRoute }>("POST", "/swaps/prepare", input, options),
@@ -1160,7 +1149,7 @@ export class HivemindOSClient {
   };
 
   readonly runs = {
-    list: () => this.request<{ runs: HivemindOSRun[] }>("GET", "/runs"),
+    list: (query: HivemindOSPage = {}) => this.request<{ runs: Omit<HivemindOSRun, "output">[]; nextBefore: string | null }>("GET", queryPath("/runs", query)),
     create: (input: {
       serviceId: HivemindOSPlatformServiceId;
       operationId?: string;
@@ -1180,7 +1169,7 @@ export class HivemindOSClient {
   };
 
   readonly approvals = {
-    list: () => this.request<{ approvals: HivemindOSApproval[] }>("GET", "/approvals"),
+    list: (query: HivemindOSPage = {}) => this.request<{ approvals: HivemindOSApproval[]; nextBefore: string | null }>("GET", queryPath("/approvals", query)),
     createServiceAction: (input: {
       serviceId: HivemindOSPlatformServiceId;
       operationId: string;
@@ -1191,20 +1180,20 @@ export class HivemindOSClient {
       files?: Array<{ fileId: string; field?: string }>;
     }, options?: HivemindOSRequestOptions) =>
       this.request<{ approval: HivemindOSApproval }>("POST", "/approvals/service-actions", input, options),
+    /** An approval with `stepUpRequired` can only be approved by the account owner in HivemindOS (403 `step_up_required` here); a key can
+     *  still reject it. Any other needs a different key than the one that asked. */
     decide: (id: string, decision: "approve" | "reject", options?: HivemindOSRequestOptions) =>
       this.request<{ approval: HivemindOSApproval }>("POST", `/approvals/${encoded(id)}`, { decision }, options),
   };
 
   readonly artifacts = {
-    list: (runId?: string) => this.request<{ artifacts: HivemindOSArtifact[] }>(
-      "GET",
-      runId ? `/artifacts?runId=${encoded(runId)}` : "/artifacts",
-    ),
+    list: (runId?: string, query: HivemindOSPage = {}) =>
+      this.request<{ artifacts: HivemindOSArtifact[]; nextBefore: string | null }>("GET", queryPath("/artifacts", { runId, ...query })),
     download: (id: string, options?: HivemindOSRequestOptions) => this.rawRequest("GET", `/artifacts/${encoded(id)}/content`, { accept: "*/*" }, options),
   };
 
   readonly webhooks = {
-    list: () => this.request<{ webhooks: HivemindOSWebhook[] }>("GET", "/webhooks"),
+    list: (query: HivemindOSPage = {}) => this.request<{ webhooks: HivemindOSWebhook[]; nextBefore: string | null }>("GET", queryPath("/webhooks", query)),
     create: (input: { url: string; events: string[]; allowedServices?: HivemindOSPlatformServiceId[] }, options?: HivemindOSRequestOptions) =>
       this.request<{ webhook: HivemindOSWebhook; signingSecret: string }>("POST", "/webhooks", input, options),
     update: (id: string, input: {
@@ -1216,15 +1205,16 @@ export class HivemindOSClient {
       this.request<{ webhook: HivemindOSWebhook }>("PATCH", `/webhooks/${encoded(id)}`, input, options),
     rotateSecret: (id: string, options?: HivemindOSRequestOptions) =>
       this.request<{ webhook: HivemindOSWebhook; signingSecret: string }>("POST", `/webhooks/${encoded(id)}/rotate-secret`, {}, options),
-    deliveries: (query: { webhookId?: string; status?: HivemindOSWebhookDelivery["status"]; limit?: number } = {}) =>
-      this.request<{ deliveries: HivemindOSWebhookDelivery[] }>("GET", queryPath("/webhook-deliveries", query)),
+    deliveries: (query: { webhookId?: string; status?: HivemindOSWebhookDelivery["status"] } & HivemindOSPage = {}) =>
+      this.request<{ deliveries: HivemindOSWebhookDelivery[]; nextBefore: string | null }>("GET", queryPath("/webhook-deliveries", query)),
     replayDelivery: (id: string, options?: HivemindOSRequestOptions) =>
       this.request<{ delivery: HivemindOSWebhookDelivery }>("POST", `/webhook-deliveries/${encoded(id)}/replay`, {}, options),
     remove: (id: string, options?: HivemindOSRequestOptions) =>
       this.request<{ webhook: HivemindOSWebhook }>("DELETE", `/webhooks/${encoded(id)}`, undefined, options),
   };
 
-  private readonly apiKey: string;
+  /** The key lives in this function alone, so logging or serialising the client never shows it. (A `#` field would break a client behind a Proxy.) */
+  private readonly authorization: () => string;
   private readonly projectId: string | null;
   private readonly endUserId: string | null;
   private readonly baseUrl: string;
@@ -1232,9 +1222,8 @@ export class HivemindOSClient {
   private readonly retryOptions: HivemindOSRetryOptions;
 
   constructor(options: HivemindOSClientOptions) {
-    const apiKey = options.apiKey.trim();
-    if (!apiKey) throw new Error("A HivemindOS API key is required.");
-    this.apiKey = apiKey;
+    const apiKey = headerSecret(options.apiKey, "HivemindOS API key");
+    this.authorization = () => `Bearer ${apiKey}`;
     this.projectId = options.projectId?.trim() || null;
     this.endUserId = options.endUserId?.trim() || null;
     this.baseUrl = platformBaseUrl(options);
@@ -1264,7 +1253,7 @@ export class HivemindOSClient {
   private baseHeaders(method: string, options: HivemindOSRequestOptions, accept: string) {
     const headers = new Headers(options.headers);
     headers.set("accept", accept);
-    headers.set("authorization", `Bearer ${this.apiKey}`);
+    headers.set("authorization", this.authorization());
     if (this.projectId) headers.set("x-hivemindos-project", this.projectId);
     const endUserId = options.endUserId?.trim() || this.endUserId;
     if (endUserId) headers.set(HIVEMINDOS_END_USER_HEADER, endUserId);
@@ -1273,14 +1262,15 @@ export class HivemindOSClient {
     return headers;
   }
 
-  private transport(method: string, url: string, headers: Headers, options: HivemindOSRequestOptions, body?: string | Uint8Array<ArrayBuffer>): TransportRequest {
+  private transport(method: string, url: string, headers: Headers, options: HivemindOSRequestOptions, body?: string | Uint8Array): TransportRequest {
+    if (url.includes(INVALID_ID)) throw new Error("A valid id is required.");
     return { fetcher: this.fetcher, url, method, headers, body, policy: resolveRetryPolicy(this.retryOptions, options), signal: options.signal };
   }
 
   private async uploadDatabasePart(
     transferId: string,
     partNumber: number,
-    value: Uint8Array<ArrayBuffer> | ArrayBuffer,
+    value: Uint8Array | ArrayBuffer,
     options: HivemindOSRequestOptions = {},
   ): Promise<ApiEnvelope<{ partNumber: number; bytes: number }, HivemindOSPlatformFailure>> {
     if (!Number.isSafeInteger(partNumber) || partNumber < 1 || partNumber > 10_000) throw new Error("A valid database transfer part number is required.");
@@ -1295,13 +1285,15 @@ export class HivemindOSClient {
   }
 
   private async uploadFile(
-    input: { name: string; contentType: string; bytes: Uint8Array<ArrayBuffer> | ArrayBuffer; purpose?: string; sha256?: string },
+    input: { name: string; contentType: string; bytes: Uint8Array | ArrayBuffer; purpose?: string; sha256?: string },
     options: HivemindOSRequestOptions = {},
   ): Promise<ApiEnvelope<{ file: HivemindOSFile }, HivemindOSPlatformFailure>> {
     const name = input.name.trim();
     if (!name || name.length > 180) throw new Error("A file name up to 180 characters is required.");
+    // It travels in a header as it is, and the API reads an accented letter there as a broken character.
+    if (!/^[\x20-\x7e]+$/u.test(name)) throw new Error("A file name can hold only unaccented Latin letters, digits and common punctuation for now. Rename the file and upload it again.");
     const bytes = input.bytes instanceof Uint8Array ? input.bytes : new Uint8Array(input.bytes);
-    if (bytes.byteLength < 1 || bytes.byteLength > 25 * 1024 * 1024) throw new Error("Files must be between 1 byte and 25 MB.");
+    if (bytes.byteLength < 1 || bytes.byteLength > 90 * 1024 * 1024) throw new Error("Files must be between 1 byte and 90 MB.");
     const headers = this.baseHeaders("POST", options, "application/json");
     headers.set("content-type", input.contentType);
     headers.set("content-length", String(bytes.byteLength));
@@ -1312,8 +1304,8 @@ export class HivemindOSClient {
   }
 
   /** A download. Its deadline covers the wait for the response to start; a timeout or network error throws HivemindOSRequestError. */
-  private rawRequest(method: "GET", path: string, input: { accept: string }, options: HivemindOSRequestOptions = {}) {
-    return requestRaw(this.transport(method, `${this.baseUrl}${path}`, this.baseHeaders(method, options, input.accept), options));
+  private async rawRequest(method: "GET", path: string, input: { accept: string }, options: HivemindOSRequestOptions = {}) {
+    return requestRaw({ ...this.transport(method, `${this.baseUrl}${path}`, this.baseHeaders(method, options, input.accept), options), signalCoversBody: true });
   }
 }
 
@@ -1323,7 +1315,7 @@ export async function createHivemindOSApiKey(input: HivemindOSApiKeyCreate & Hiv
   baseUrl?: string;
   fetch?: typeof globalThis.fetch;
   signal?: AbortSignal;
-}): Promise<ApiEnvelope<{ apiKey: HivemindOSApiKey; secret: string }, HivemindOSPlatformFailure>> {
+}): Promise<ApiEnvelope<HivemindOSIssuedApiKey, HivemindOSPlatformFailure>> {
   const fetcher = input.fetch ?? globalThis.fetch;
   if (!fetcher) throw new Error("A fetch implementation is required.");
   // `privacy` pins the key in the request body, whatever base URL creates it.
@@ -1332,9 +1324,9 @@ export async function createHivemindOSApiKey(input: HivemindOSApiKeyCreate & Hiv
     accept: "application/json",
     "content-type": "application/json",
     "idempotency-key": input.idempotencyKey,
-    "x-hivemindos-credit-token": input.creditToken,
+    "x-hivemindos-credit-token": headerSecret(input.creditToken, "HivemindOS credit token"),
   });
-  return requestEnvelope<{ apiKey: HivemindOSApiKey; secret: string }, HivemindOSPlatformFailure>({
+  return requestEnvelope<HivemindOSIssuedApiKey, HivemindOSPlatformFailure>({
     fetcher,
     url: `${baseUrl}/api-keys`,
     method: "POST",

@@ -1,7 +1,26 @@
 {
   "name": "@hivemindos/sdk",
-  "version": "1.7.0",
-  "description": "Stable public compatibility contracts for HivemindOS integrations.",
+  "version": "1.8.0",
+  "description": "TypeScript client for the HivemindOS SuperAgent API: one key gives AI agents shared memory, web search, models, media and wallets.",
+  "keywords": [
+    "ai-agents",
+    "agent-memory",
+    "mcp",
+    "llm",
+    "web-search",
+    "x402",
+    "agentpad",
+    "superagent",
+    "hivemindos"
+  ],
+  "homepage": "https://hivemindos.app/superagent-api/docs/",
+  "bugs": {
+    "url": "https://github.com/LiamVisionary/hivemindos-sdk/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LiamVisionary/hivemindos-sdk.git"
+  },
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",
@@ -9,11 +28,12 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "default": "./dist/index.js"
     }
   },
   "files": [
     "dist",
+    "examples",
     "LICENSE",
     "README.md",
     "TRADEMARK.md"

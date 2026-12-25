@@ -3,18 +3,18 @@ export const HIVEMINDOS_COMPATIBILITY_VERSION = "1.0.0" as const;
 export type JsonPrimitive = boolean | null | number | string;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
 
-export type ApiSuccess<T extends Record<string, unknown> = Record<string, never>> = {
+export type ApiSuccess<T extends Record<string, unknown> = Record<never, never>> = {
   ok: true;
 } & T;
 
-export type ApiFailure<T extends Record<string, unknown> = Record<string, never>> = {
+export type ApiFailure<T extends Record<string, unknown> = Record<never, never>> = {
   ok: false;
   error: string;
 } & T;
 
 export type ApiEnvelope<
-  TSuccess extends Record<string, unknown> = Record<string, never>,
-  TFailure extends Record<string, unknown> = Record<string, never>,
+  TSuccess extends Record<string, unknown> = Record<never, never>,
+  TFailure extends Record<string, unknown> = Record<never, never>,
 > = ApiSuccess<TSuccess> | ApiFailure<TFailure>;
 
 export function isApiFailure(value: unknown): value is ApiFailure {
@@ -143,7 +143,9 @@ export function defineConnectorManifest<
 }
 
 export * from "./platform.ts";
+export * from "./agentpad.ts";
 export * from "./memory.ts";
+export * from "./swaps.ts";
 export * from "./transport.ts";
 
 export const AGENT_PLUGINS_VERSION = "1.0.0" as const;
